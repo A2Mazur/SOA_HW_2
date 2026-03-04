@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+.venv/
+.env
+*.log
+
+# Generated OpenAPI code
+generated/
+
+# Build artifacts
+.dist/
+.build/
