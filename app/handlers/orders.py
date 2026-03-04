@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 from datetime import datetime, timedelta
 from decimal import Decimal
-from typing import Dict, List, Tuple
+from typing import Dict, Iterable, Tuple
 
 from sqlalchemy.orm import Session
 
@@ -24,26 +24,30 @@ from app.models import (
 )
 from app.security import AuthUser
 
-RATE_LIMIT_MINUTES = int(os.getenv("ORDER_RATE_LIMIT_MINUTES", "5"))
+RATE_LIMIT = timedelta(minutes=int(os.getenv("ORDER_RATE_LIMIT_MINUTES", "5")))
 
 
-def _now() -> datetime:
+def _utcnow() -> datetime:
     return datetime.utcnow()
 
 
-def _check_rate_limit(db: Session, user_id: int, op_type: OperationType) -> None:
+def _deny_seller(current_user: AuthUser) -> None:
+    if current_user.role == Role.SELLER.value:
+        raise ApiError("ACCESS_DENIED", "Access denied", status_code=403)
+
+
+def _enforce_rate_limit(db: Session, user_id: int, op_type: OperationType) -> None:
     last_op = (
         db.query(UserOperation)
         .filter(UserOperation.user_id == user_id, UserOperation.operation_type == op_type)
         .order_by(UserOperation.created_at.desc())
         .first()
     )
-    if last_op:
-        if _now() - last_op.created_at < timedelta(minutes=RATE_LIMIT_MINUTES):
-            raise ApiError("ORDER_LIMIT_EXCEEDED", "Order limit exceeded", status_code=429)
+    if last_op and _utcnow() - last_op.created_at < RATE_LIMIT:
+        raise ApiError("ORDER_LIMIT_EXCEEDED", "Order limit exceeded", status_code=429)
 
 
-def _check_active_order(db: Session, user_id: int) -> None:
+def _enforce_no_active_order(db: Session, user_id: int) -> None:
     active = (
         db.query(Order)
         .filter(Order.user_id == user_id, Order.status.in_([OrderStatus.CREATED, OrderStatus.PAYMENT_PENDING]))
@@ -53,119 +57,113 @@ def _check_active_order(db: Session, user_id: int) -> None:
         raise ApiError("ORDER_HAS_ACTIVE", "User has active order", status_code=409)
 
 
-def _load_products_for_items(db: Session, items) -> Dict[int, Product]:
-    ids = [item.product_id for item in items]
-    products = (
-        db.query(Product)
-        .filter(Product.id.in_(ids))
-        .with_for_update()
-        .all()
-    )
-    product_map = {p.id: p for p in products}
-    missing = [pid for pid in ids if pid not in product_map]
+def _load_products(db: Session, items) -> Dict[int, Product]:
+    product_ids = [item.product_id for item in items]
+    products = db.query(Product).filter(Product.id.in_(product_ids)).with_for_update().all()
+    by_id = {p.id: p for p in products}
+
+    missing = [pid for pid in product_ids if pid not in by_id]
     if missing:
         raise ApiError("PRODUCT_NOT_FOUND", "Product not found", status_code=404, details={"ids": missing})
-    return product_map
+    return by_id
 
 
-def _ensure_products_active(product_map: Dict[int, Product]) -> None:
-    for product in product_map.values():
+def _assert_active_products(products_by_id: Dict[int, Product]) -> None:
+    for product in products_by_id.values():
         if product.status != ProductStatus.ACTIVE:
             raise ApiError("PRODUCT_INACTIVE", "Product inactive", status_code=409)
 
 
-def _check_stock(product_map: Dict[int, Product], items) -> None:
-    insufficient = []
+def _assert_stock(products_by_id: Dict[int, Product], items) -> None:
+    shortage = []
     for item in items:
-        product = product_map[item.product_id]
+        product = products_by_id[item.product_id]
         if product.stock < item.quantity:
-            insufficient.append(
+            shortage.append(
                 {
                     "product_id": product.id,
                     "requested": item.quantity,
                     "available": product.stock,
                 }
             )
-    if insufficient:
+    if shortage:
         raise ApiError(
             "INSUFFICIENT_STOCK",
             "Insufficient stock",
             status_code=409,
-            details={"items": insufficient},
+            details={"items": shortage},
         )
 
 
-def _reserve_stock(product_map: Dict[int, Product], items) -> None:
+def _reserve_stock(products_by_id: Dict[int, Product], items) -> None:
     for item in items:
-        product = product_map[item.product_id]
-        product.stock -= item.quantity
+        products_by_id[item.product_id].stock -= item.quantity
 
 
-def _return_stock(product_map: Dict[int, Product], items) -> None:
+def _restore_stock(products_by_id: Dict[int, Product], items) -> None:
     for item in items:
-        product = product_map[item.product_id]
-        product.stock += item.quantity
+        products_by_id[item.product_id].stock += item.quantity
 
 
-def _calc_total(product_map: Dict[int, Product], items) -> Decimal:
+def _total_amount(products_by_id: Dict[int, Product], items) -> Decimal:
     total = Decimal("0")
     for item in items:
-        product = product_map[item.product_id]
+        product = products_by_id[item.product_id]
         total += Decimal(product.price) * Decimal(item.quantity)
     return total
 
 
-def _apply_promo(
+def _discount_for(promo: PromoCode, total: Decimal) -> Decimal:
+    if promo.discount_type == DiscountType.PERCENTAGE:
+        raw = total * Decimal(promo.discount_value) / Decimal("100")
+        cap = total * Decimal("0.70")
+        return min(raw, cap)
+    return min(Decimal(promo.discount_value), total)
+
+
+def _apply_promo_code(
     db: Session,
     code: str,
-    total_amount: Decimal,
+    total: Decimal,
     increment_use: bool,
 ) -> Tuple[PromoCode, Decimal, Decimal]:
     promo = db.query(PromoCode).filter(PromoCode.code == code).with_for_update().first()
-    now = _now()
+    now = _utcnow()
+
     if not promo or not promo.active:
         raise ApiError("PROMO_CODE_INVALID", "Promo code invalid", status_code=422)
-    if promo.current_uses >= promo.max_uses and increment_use:
+    if increment_use and promo.current_uses >= promo.max_uses:
         raise ApiError("PROMO_CODE_INVALID", "Promo code invalid", status_code=422)
     if now < promo.valid_from or now > promo.valid_until:
         raise ApiError("PROMO_CODE_INVALID", "Promo code invalid", status_code=422)
-    if total_amount < promo.min_order_amount:
-        raise ApiError("PROMO_CODE_MIN_AMOUNT", "Order amount ниже минимума", status_code=422)
+    if total < promo.min_order_amount:
+        raise ApiError("PROMO_CODE_MIN_AMOUNT", "Order total below promo minimum", status_code=422)
 
-    if promo.discount_type == DiscountType.PERCENTAGE:
-        discount = (total_amount * Decimal(promo.discount_value) / Decimal("100"))
-        max_discount = total_amount * Decimal("0.70")
-        if discount > max_discount:
-            discount = max_discount
-    else:
-        discount = min(Decimal(promo.discount_value), total_amount)
-
+    discount = _discount_for(promo, total)
     if increment_use:
         promo.current_uses += 1
 
-    total_after = total_amount - discount
-    return promo, discount, total_after
+    return promo, discount, total - discount
 
 
 def create_order(body: OrderCreate, current_user: AuthUser, db: Session):
-    if current_user.role == Role.SELLER.value:
-        raise ApiError("ACCESS_DENIED", "Access denied", status_code=403)
+    _deny_seller(current_user)
 
     with db.begin():
-        _check_rate_limit(db, current_user.id, OperationType.CREATE_ORDER)
-        _check_active_order(db, current_user.id)
+        _enforce_rate_limit(db, current_user.id, OperationType.CREATE_ORDER)
+        _enforce_no_active_order(db, current_user.id)
 
-        product_map = _load_products_for_items(db, body.items)
-        _ensure_products_active(product_map)
-        _check_stock(product_map, body.items)
-        _reserve_stock(product_map, body.items)
+        products_by_id = _load_products(db, body.items)
+        _assert_active_products(products_by_id)
+        _assert_stock(products_by_id, body.items)
+        _reserve_stock(products_by_id, body.items)
 
-        total = _calc_total(product_map, body.items)
+        total = _total_amount(products_by_id, body.items)
         discount = Decimal("0")
         promo = None
 
         if body.promo_code:
-            promo, discount, total = _apply_promo(db, body.promo_code, total, increment_use=True)
+            promo, discount, total = _apply_promo_code(db, body.promo_code, total, increment_use=True)
 
         order = Order(
             user_id=current_user.id,
@@ -178,14 +176,15 @@ def create_order(body: OrderCreate, current_user: AuthUser, db: Session):
         db.flush()
 
         for item in body.items:
-            product = product_map[item.product_id]
-            order_item = OrderItem(
-                order=order,
-                product_id=product.id,
-                quantity=item.quantity,
-                price_at_order=product.price,
+            product = products_by_id[item.product_id]
+            order.items.append(
+                OrderItem(
+                    order=order,
+                    product_id=product.id,
+                    quantity=item.quantity,
+                    price_at_order=product.price,
+                )
             )
-            order.items.append(order_item)
 
         db.add(UserOperation(user_id=current_user.id, operation_type=OperationType.CREATE_ORDER))
         db.flush()
@@ -199,8 +198,7 @@ def get_order(order_id: int, current_user: AuthUser, db: Session):
     if not order:
         raise ApiError("ORDER_NOT_FOUND", "Order not found", status_code=404)
 
-    if current_user.role == Role.SELLER.value:
-        raise ApiError("ACCESS_DENIED", "Access denied", status_code=403)
+    _deny_seller(current_user)
     if current_user.role != Role.ADMIN.value and order.user_id != current_user.id:
         raise ApiError("ORDER_OWNERSHIP_VIOLATION", "Order ownership violation", status_code=403)
 
@@ -208,8 +206,7 @@ def get_order(order_id: int, current_user: AuthUser, db: Session):
 
 
 def update_order(order_id: int, body: OrderUpdate, current_user: AuthUser, db: Session):
-    if current_user.role == Role.SELLER.value:
-        raise ApiError("ACCESS_DENIED", "Access denied", status_code=403)
+    _deny_seller(current_user)
 
     with db.begin():
         order = db.query(Order).filter(Order.id == order_id).with_for_update().first()
@@ -220,55 +217,48 @@ def update_order(order_id: int, body: OrderUpdate, current_user: AuthUser, db: S
         if order.status != OrderStatus.CREATED:
             raise ApiError("INVALID_STATE_TRANSITION", "Invalid state transition", status_code=409)
 
-        _check_rate_limit(db, current_user.id, OperationType.UPDATE_ORDER)
+        _enforce_rate_limit(db, current_user.id, OperationType.UPDATE_ORDER)
 
         old_items = list(order.items)
         if old_items:
-            old_product_map = _load_products_for_items(db, old_items)
-            _return_stock(old_product_map, old_items)
+            old_products = _load_products(db, old_items)
+            _restore_stock(old_products, old_items)
 
         order.items.clear()
 
-        new_product_map = _load_products_for_items(db, body.items)
-        _ensure_products_active(new_product_map)
-        _check_stock(new_product_map, body.items)
-        _reserve_stock(new_product_map, body.items)
+        new_products = _load_products(db, body.items)
+        _assert_active_products(new_products)
+        _assert_stock(new_products, body.items)
+        _reserve_stock(new_products, body.items)
 
-        total = _calc_total(new_product_map, body.items)
+        total = _total_amount(new_products, body.items)
         discount = Decimal("0")
         promo = order.promo_code
 
         if promo:
-            now = _now()
-            if now < promo.valid_from or now > promo.valid_until or not promo.active:
+            now = _utcnow()
+            if not promo.active or now < promo.valid_from or now > promo.valid_until:
                 raise ApiError("PROMO_CODE_INVALID", "Promo code invalid", status_code=422)
             if total < promo.min_order_amount:
                 promo.current_uses = max(promo.current_uses - 1, 0)
                 promo = None
             else:
-                if promo.discount_type == DiscountType.PERCENTAGE:
-                    discount = (total * Decimal(promo.discount_value) / Decimal("100"))
-                    max_discount = total * Decimal("0.70")
-                    if discount > max_discount:
-                        discount = max_discount
-                else:
-                    discount = min(Decimal(promo.discount_value), total)
-        else:
-            promo = None
+                discount = _discount_for(promo, total)
 
         order.total_amount = total - discount
         order.discount_amount = discount
         order.promo_code = promo
 
         for item in body.items:
-            product = new_product_map[item.product_id]
-            order_item = OrderItem(
-                order=order,
-                product_id=product.id,
-                quantity=item.quantity,
-                price_at_order=product.price,
+            product = new_products[item.product_id]
+            order.items.append(
+                OrderItem(
+                    order=order,
+                    product_id=product.id,
+                    quantity=item.quantity,
+                    price_at_order=product.price,
+                )
             )
-            order.items.append(order_item)
 
         db.add(UserOperation(user_id=current_user.id, operation_type=OperationType.UPDATE_ORDER))
         db.flush()
@@ -278,8 +268,7 @@ def update_order(order_id: int, body: OrderUpdate, current_user: AuthUser, db: S
 
 
 def cancel_order(order_id: int, current_user: AuthUser, db: Session):
-    if current_user.role == Role.SELLER.value:
-        raise ApiError("ACCESS_DENIED", "Access denied", status_code=403)
+    _deny_seller(current_user)
 
     with db.begin():
         order = db.query(Order).filter(Order.id == order_id).with_for_update().first()
@@ -292,8 +281,8 @@ def cancel_order(order_id: int, current_user: AuthUser, db: Session):
 
         items = list(order.items)
         if items:
-            product_map = _load_products_for_items(db, items)
-            _return_stock(product_map, items)
+            products_by_id = _load_products(db, items)
+            _restore_stock(products_by_id, items)
 
         if order.promo_code:
             order.promo_code.current_uses = max(order.promo_code.current_uses - 1, 0)
